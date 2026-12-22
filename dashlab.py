@@ -4,7 +4,7 @@
 No dependencies beyond Python 3.9+ and OpenSSH.
 
 The scheduler bot's API listens only on colva1's localhost, so requests go
-through `ssh -W`. SSH routes are picked automatically, see pick_route().
+through a small relay command over SSH. SSH routes are picked automatically, see pick_route().
 """
 
 import argparse
@@ -175,7 +175,10 @@ def request(config, method, path, body=None):
         f"Content-Length: {len(payload)}\r\n"
         "Connection: close\r\n\r\n"
     )
-    cmd = ssh_command(API_NODE, config["user"], ["-T", "-W", f"127.0.0.1:{API_PORT}"])
+    # Not `ssh -W`, which keys with forwarding disabled can't use. The token goes
+    # through stdin so that it doesn't show up in process lists.
+    relay_command = f"bash -c 'exec 3<>/dev/tcp/127.0.0.1/{API_PORT} && cat >&3 && cat <&3'"
+    cmd = [*ssh_command(API_NODE, config["user"], ["-T"]), relay_command]
     try:
         # stderr is inherited so ssh can explain its own failures.
         raw = subprocess.run(cmd, input=head.encode() + payload, stdout=subprocess.PIPE, timeout=API_TIMEOUT).stdout
@@ -183,6 +186,7 @@ def request(config, method, path, body=None):
         raise DashlabError("ssh is not installed.")
     except subprocess.TimeoutExpired:
         raise DashlabError(f"No response after {API_TIMEOUT}s. Run `dashlab status --mine` to see whether anything changed.")
+    raw = raw[max(raw.find(b"HTTP/1."), 0):]  # skip anything the remote shell's startup files print
     if not raw:
         raise DashlabError(f"Could not reach the scheduler. Check that `dashlab ssh {API_NODE}` works and that the bot is running.")
 

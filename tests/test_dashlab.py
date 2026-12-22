@@ -17,7 +17,8 @@ FAKE_SSH = """#!{python}
 import os, socket, sys
 with open(os.environ["SSH_LOG"], "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")
-if "-W" in sys.argv:
+if "/dev/tcp/" in sys.argv[-1]:
+    print("noise from .bashrc", flush=True)
     s = socket.create_connection(("127.0.0.1", int(os.environ["FAKE_PORT"])))
     s.sendall(sys.stdin.buffer.read())
     while data := s.recv(65536):
