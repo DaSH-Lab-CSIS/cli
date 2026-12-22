@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dashlab - reserve and reach DaSH cluster nodes from your own device.
+"""dashlab - reserve and reach DaSH cluster nodes. Made for coding agents.
 
 No dependencies beyond Python 3.9+ and OpenSSH.
 
@@ -14,15 +14,18 @@ import io
 import json
 import os
 import re
-import shlex
-import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+VERSION = "0.4.0"  # bump this to tell people to upgrade
+LATEST_URL = "https://raw.githubusercontent.com/DaSH-Lab-CSIS/cli/main/dashlab.py"
+UPGRADE_COMMAND = "uv tool install --force git+https://github.com/DaSH-Lab-CSIS/cli"
 
 DOMAIN = "dashlab.in"
 API_PORT = int(os.environ.get("DASHLAB_API_PORT", "4680"))
@@ -42,12 +45,9 @@ PROBE_TIMEOUT = 3
 
 CONFIG_FILE = Path.home() / ".config" / "dashlab" / "config.json"
 ROUTE_FILE = CONFIG_FILE.with_name("last-route")
-UPDATE_STAMP = CONFIG_FILE.with_name("last-update")
-UPDATE_LOG = CONFIG_FILE.with_name("update.log")
+UPDATE_FILE = CONFIG_FILE.with_name("latest-version")
 UPDATE_INTERVAL = 24 * 3600
-PACKAGE = "dashlab-cli"
-SSH_DIR = Path.home() / ".ssh"
-SSH_INCLUDE = "dashlab.conf"
+UPDATE_TIMEOUT = 3
 
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 REASONS = {
@@ -59,6 +59,15 @@ REASONS = {
 
 
 class DashlabError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError(f"{message}\n{self.format_usage().strip()}")
+
+
+class UsageError(DashlabError):
     pass
 
 
@@ -92,37 +101,35 @@ def save_config(config):
 
 # --- Updates -----------------------------------------------------------------
 
-def update_command():
-    """Return the command that upgrades this install, or None if it can't be."""
-    prefix = Path(sys.prefix)
-    for marker, command in {
-        "uv-receipt.toml": ["uv", "tool", "upgrade", PACKAGE],
-        "pipx_metadata.json": ["pipx", "upgrade", PACKAGE],
-    }.items():
-        if (prefix / marker).exists():
-            return command if shutil.which(command[0]) else None
-    return None  # a copied file or a development checkout
+def parse_version(text):
+    return tuple(int(n) for n in text.split("."))
 
 
-def start_update():
-    """Once a day, upgrade in the background. Takes effect on the next run."""
-    if os.environ.get("DASHLAB_NO_UPDATE"):
-        return
+def latest_version():
+    """Return the version on main, asking GitHub at most once a day."""
     try:
-        if time.time() - UPDATE_STAMP.stat().st_mtime < UPDATE_INTERVAL:
-            return
+        if time.time() - UPDATE_FILE.stat().st_mtime < UPDATE_INTERVAL:
+            return UPDATE_FILE.read_text().strip()
     except OSError:
         pass
-    command = update_command()
-    if not command:
-        return
     try:
-        UPDATE_STAMP.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        UPDATE_STAMP.touch()
-        with open(UPDATE_LOG, "w") as log:
-            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-    except OSError:
-        pass  # never let updating get in the way of the actual command
+        with urllib.request.urlopen(LATEST_URL, timeout=UPDATE_TIMEOUT) as response:
+            found = re.search(rb'^VERSION = "([\d.]+)"', response.read(), re.MULTILINE)
+        version = found.group(1).decode() if found else VERSION
+    except (OSError, http.client.HTTPException):
+        version = VERSION  # offline: try again tomorrow rather than slowing down every command
+    UPDATE_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    UPDATE_FILE.write_text(version)
+    return version
+
+
+def print_update_notice():
+    try:
+        latest = latest_version()
+        if parse_version(latest) > parse_version(VERSION):
+            print(f"dashlab: update available ({VERSION} -> {latest}). Upgrade with: {UPGRADE_COMMAND}", file=sys.stderr)
+    except (OSError, ValueError):
+        pass  # never let this get in the way of the actual command
 
 
 # --- Routing -----------------------------------------------------------------
@@ -245,7 +252,7 @@ def request(token, method, path, body=None):
 
 # --- Commands ----------------------------------------------------------------
 
-def cmd_login(_args):
+def cmd_login(args):
     if sys.stdin.isatty():
         token = getpass.getpass("Token from /token in Slack (hidden): ").strip()
     else:
@@ -254,11 +261,17 @@ def cmd_login(_args):
         raise DashlabError('That doesn\'t look like a token. It should start with "dash_".')
     me = request(token, "GET", "/v1/me")
     save_config({"token": token})
-    print(f"Logged in as {me['name']}.")
+    if args.json:
+        print(json.dumps({"name": me["name"], "userId": me["userId"]}, indent=2))
+    else:
+        print(f"Logged in as {me['name']}.")
 
 
-def cmd_logout(_args):
+def cmd_logout(args):
     CONFIG_FILE.unlink(missing_ok=True)
+    if args.json:
+        print(json.dumps({"loggedOut": True}, indent=2))
+        return
     print("Token removed from this device. Use `/token revoke` in Slack to cancel it everywhere.")
 
 
@@ -314,101 +327,35 @@ def cmd_ssh(args):
     run_replacing_process([*ssh_command(node, user or args.login), *args.command])
 
 
-def cmd_ssh_setup(_args):
-    names = [check_name(n["id"], "node name") for n in request(load_config()["token"], "GET", "/v1/nodes")["nodes"]]
-    program = os.path.abspath(shutil.which(sys.argv[0]) or sys.argv[0])
-    proxy = shlex.quote(program).replace("%", "%%")
-
-    SSH_DIR.mkdir(mode=0o700, exist_ok=True)
-    (SSH_DIR / SSH_INCLUDE).write_text(
-        "# Written by `dashlab ssh-setup`. Run it again when nodes are added.\n"
-        f"Host {' '.join(names)}\n"
-        f"    HostName %h.{DOMAIN}\n"
-        f"    ProxyCommand {proxy} _proxy %h %p\n"
-    )
-
-    main_config = SSH_DIR / "config"
-    existing = main_config.read_text() if main_config.exists() else ""
-    include = f"Include {SSH_INCLUDE}"
-    if include not in existing.splitlines():
-        if existing:
-            shutil.copy2(main_config, SSH_DIR / "config.before-dashlab")
-        # Must come first: ssh uses the first value it finds, and an Include
-        # placed after a Host line would only apply to that host.
-        main_config.write_text(f"{include}\n\n{existing}")
-        main_config.chmod(0o600)
-        print(f"Added `{include}` to {main_config}.")
-    print(f"Done. ssh, scp, rsync and VS Code now work with plain node names, e.g. `ssh <user>@{names[0]}`.")
-
-
-def relay(sock):
-    """Copy stdin to the socket and the socket to stdout, until the socket closes."""
-    def upload():
-        try:
-            while data := os.read(0, 65536):
-                sock.sendall(data)
-            sock.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-
-    threading.Thread(target=upload, daemon=True).start()
-    try:
-        while data := sock.recv(65536):
-            view = memoryview(data)
-            while view:
-                view = view[os.write(1, view):]
-    except OSError:
-        pass
-
-
-def cmd_proxy(args):
-    """ProxyCommand used by the config that `dashlab ssh-setup` writes."""
-    check_name(args.host, "host")
-    jumps = pick_route(args.host, args.port)
-    if jumps:
-        *earlier, last = jumps
-        via = ["-J", ",".join(earlier)] if earlier else []
-        run_replacing_process(["ssh", *via, "-W", f"{args.host}:{args.port}", last])
-    try:
-        sock = socket.create_connection((args.host, args.port), timeout=15)
-    except OSError as err:
-        raise DashlabError(f"Could not connect to {args.host}: {err}")
-    sock.settimeout(None)
-    relay(sock)
-    # Skip normal shutdown, which can hang on the thread still reading stdin.
-    os._exit(0)
-
-
 def build_parser():
-    parser = argparse.ArgumentParser(prog="dashlab", description="Reserve and reach DaSH cluster nodes.",
-                                     epilog="Exit code is 0 only if everything requested succeeded.")
+    parser = Parser(prog="dashlab", description="Reserve and reach DaSH cluster nodes.",
+                    epilog="Exit code: 0 if everything requested succeeded, 1 if not, 2 for wrong usage.")
+    parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="name", required=True, metavar="command")
 
-    def add(name, func, help_text, json_flag=False):
+    def add(name, func, help_text):
         p = commands.add_parser(name, help=help_text, description=help_text)
-        p.set_defaults(func=func)
-        if json_flag:
-            p.add_argument("--json", action="store_true", help="machine-readable output")
+        p.set_defaults(func=func, json=False)
+        if name != "ssh":
+            p.add_argument("--json", action="store_true", help="print JSON, including for errors")
         return p
 
-    p = add("status", cmd_status, "Show nodes and who has them", json_flag=True)
+    p = add("status", cmd_status, "Show nodes and who has them")
     p.add_argument("--free", action="store_true", help="only free nodes")
     p.add_argument("--mine", action="store_true", help="only nodes you reserved")
 
-    p = add("reserve", cmd_reserve, "Reserve nodes", json_flag=True)
+    p = add("reserve", cmd_reserve, "Reserve nodes")
     p.add_argument("nodes", nargs="+", metavar="node")
     p.add_argument("--hours", type=float, required=True, help="up to 6, or 24 with --paper-deadline")
-    p.add_argument("--paper-deadline", action="store_true", help="you have a paper deadline this week")
+    p.add_argument("--paper-deadline", action="store_true", help="the user has a paper deadline this week")
 
-    p = add("free", cmd_free, "Release nodes you reserved", json_flag=True)
+    p = add("free", cmd_free, "Release nodes you reserved")
     p.add_argument("nodes", nargs="+", metavar="node")
 
     p = add("ssh", cmd_ssh, "SSH to a node, picking the route automatically")
     p.add_argument("-l", "--login", metavar="user", help="same as <user>@<node>")
-    p.add_argument("target", metavar="[user@]node", help="user is the cluster user of the project you're working on")
+    p.add_argument("target", metavar="[user@]node", help="user is the cluster user of the current project")
     p.add_argument("command", nargs=argparse.REMAINDER, help="command to run on the node")
-
-    add("ssh-setup", cmd_ssh_setup, "Make plain `ssh <user>@<node>`, scp, rsync and VS Code pick the route too")
 
     add("login", cmd_login, "Save your token (get one with /token in Slack)")
     add("logout", cmd_logout, "Delete the saved token from this device")
@@ -416,21 +363,20 @@ def build_parser():
 
 
 def main():
-    # Internal, so it is left out of --help.
-    if sys.argv[1:2] == ["_proxy"]:
-        p = argparse.ArgumentParser(prog="dashlab _proxy")
-        p.add_argument("host")
-        p.add_argument("port", type=int)
-        args, func = p.parse_args(sys.argv[2:]), cmd_proxy
-    else:
-        args = build_parser().parse_args()
-        func = args.func
-        start_update()
+    argv = sys.argv[1:]
+    # Decided before parsing so that usage errors are JSON too. After `ssh`,
+    # --json belongs to the remote command.
+    as_json = "--json" in argv and argv[0] != "ssh"
     try:
-        return func(args) or 0
+        args = build_parser().parse_args(argv)
+        print_update_notice()
+        return args.func(args) or 0
     except DashlabError as err:
-        print(f"dashlab: {err}", file=sys.stderr)
-        return 1
+        if as_json:
+            print(json.dumps({"error": str(err)}, indent=2))
+        else:
+            print(f"dashlab: {err}", file=sys.stderr)
+        return 2 if isinstance(err, UsageError) else 1
     except KeyboardInterrupt:
         return 130
 

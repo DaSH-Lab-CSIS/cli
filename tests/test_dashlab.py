@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -42,7 +44,7 @@ class FakeApi(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers["Authorization"] != "Bearer dash_good":
             return self.reply(401, {"error": "Invalid or expired token."})
-        self.reply(200, {"name": "Me"} if self.path == "/v1/me" else {"nodes": NODES})
+        self.reply(200, {"name": "Me", "userId": "U1"} if self.path == "/v1/me" else {"nodes": NODES})
 
     def do_POST(self):
         nodes = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["nodes"]
@@ -109,37 +111,37 @@ class UpdateTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
-        env = {k: v for k, v in os.environ.items() if k != "DASHLAB_NO_UPDATE"}
         for patch in [
-            mock.patch.object(dashlab, "UPDATE_STAMP", self.dir / "config" / "last-update"),
-            mock.patch.object(dashlab, "UPDATE_LOG", self.dir / "config" / "update.log"),
-            mock.patch.object(sys, "prefix", str(self.dir)),
-            mock.patch.object(dashlab.shutil, "which", lambda name: name),
-            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(dashlab, "UPDATE_FILE", Path(tmp.name) / "dashlab" / "latest-version"),
+            mock.patch.object(dashlab, "VERSION", "0.9.0"),
         ]:
             patch.start()
             self.addCleanup(patch.stop)
 
-    def updates(self):
-        with mock.patch.object(dashlab.subprocess, "Popen") as popen:
-            dashlab.start_update()
-        return [c.args[0][0] for c in popen.call_args_list]
+    def notice(self, reply):
+        """Return the notice printed and whether GitHub was asked."""
+        kwargs = {"side_effect": reply} if isinstance(reply, Exception) else {"return_value": io.BytesIO(reply)}
+        with mock.patch.object(dashlab.urllib.request, "urlopen", **kwargs) as urlopen, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            dashlab.print_update_notice()
+        return err.getvalue(), urlopen.called
 
-    def test_once_a_day(self):
-        (self.dir / "uv-receipt.toml").touch()
-        self.assertEqual(self.updates(), ["uv"])
-        self.assertEqual(self.updates(), [])
+    def test_notice_every_run_but_one_check_a_day(self):
+        text, asked = self.notice(b'x = 1\nVERSION = "0.10.0"  # note\n')
+        self.assertIn("0.9.0 -> 0.10.0", text)
+        self.assertTrue(asked)
+        text, asked = self.notice(b"")
+        self.assertIn("0.9.0 -> 0.10.0", text)
+        self.assertFalse(asked)
         old = dashlab.time.time() - dashlab.UPDATE_INTERVAL - 1
-        os.utime(dashlab.UPDATE_STAMP, (old, old))
-        self.assertEqual(self.updates(), ["uv"])
+        os.utime(dashlab.UPDATE_FILE, (old, old))
+        self.assertEqual(self.notice(b'VERSION = "0.9.0"\n'), ("", True))
 
-    def test_pipx_unmanaged_and_opt_out(self):
-        self.assertEqual(self.updates(), [])
-        (self.dir / "pipx_metadata.json").touch()
-        with mock.patch.dict(os.environ, {"DASHLAB_NO_UPDATE": "1"}):
-            self.assertEqual(self.updates(), [])
-        self.assertEqual(self.updates(), ["pipx"])
+    def test_silent_when_offline_or_unreadable(self):
+        self.assertEqual(self.notice(OSError("offline")), ("", True))
+        self.assertEqual(self.notice(b""), ("", False))
+        dashlab.UPDATE_FILE.write_text("junk")
+        self.assertEqual(self.notice(b""), ("", False))
 
 
 class CliTest(unittest.TestCase):
@@ -155,6 +157,9 @@ class CliTest(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        # Already checked today, so tests never contact GitHub.
+        (self.home / ".config" / "dashlab").mkdir(parents=True)
+        (self.home / ".config" / "dashlab" / "latest-version").write_text(dashlab.VERSION)
         self.log = self.home / "ssh.log"
         self.env = {**os.environ, "HOME": tmp.name, "PATH": f"{self.home / 'bin'}:{os.environ['PATH']}",
                     "DASHLAB_ROUTE": "campnet", "SSH_LOG": str(self.log), "FAKE_PORT": str(server.server_port)}
@@ -210,20 +215,14 @@ class CliTest(unittest.TestCase):
         for bad in ["@vagator1", "-x@vagator1", "a@b@vagator1"]:
             self.run_cli("ssh", "--", bad, code=1)
 
-    def test_ssh_setup_keeps_existing_config_and_is_repeatable(self):
-        self.login()
-        ssh_dir = self.home / ".ssh"
-        ssh_dir.mkdir()
-        (ssh_dir / "config").write_text("Host other\n    User x\n")
-        self.run_cli("ssh-setup")
-        first = (ssh_dir / "config").read_text()
-        self.assertEqual(first, "Include dashlab.conf\n\nHost other\n    User x\n")
-        self.run_cli("ssh-setup")
-        self.assertEqual((ssh_dir / "config").read_text(), first)
-        self.assertEqual((ssh_dir / "config.before-dashlab").read_text(), "Host other\n    User x\n")
-        written = (ssh_dir / "dashlab.conf").read_text()
-        self.assertIn("Host vagator1 colva1\n", written)
-        self.assertNotIn("User ", written)
+    def test_json_everywhere(self):
+        self.assertIn("Not logged in", json.loads(self.run_cli("status", "--json", code=1))["error"])
+        self.assertIn("--hours", json.loads(self.run_cli("reserve", "vagator1", "--json", code=2))["error"])
+        self.assertIn("--hours", self.run_cli("reserve", "vagator1", code=2))
+        self.assertEqual(json.loads(self.run_cli("login", "--json", stdin="dash_good\n"))["name"], "Me")
+        failed = json.loads(self.run_cli("reserve", "colva1", "--hours", "1", "--json", code=1))["failed"]
+        self.assertEqual(failed, [{"id": "colva1", "reason": "already_reserved"}])
+        self.assertEqual(json.loads(self.run_cli("logout", "--json")), {"loggedOut": True})
 
 
 if __name__ == "__main__":

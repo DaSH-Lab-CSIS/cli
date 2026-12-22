@@ -17,12 +17,15 @@ You are setting up `dashlab` on the user's own device. It reserves DaSH cluster 
 
    Never ask for the token in chat, and never read `~/.config/dashlab/config.json`. Wait until they say it's done.
 
-4. **Check it.** Run `dashlab status`. If it can't reach the scheduler, check whether SSH is the problem with `ssh dashlab@lab.dashlab.in hostname`, or off campus `ssh -J dashlab@campnet.dashlab.in dashlab@lab.dashlab.in hostname`. The user's SSH key must be on both jump hosts.
+4. **Check it.** Run `dashlab status --json`. If it can't reach the scheduler, find out whether SSH is the problem. Depending on the user's location, `lab.dashlab.in` may only be reachable through `campnet.dashlab.in`, so try both:
+   ```bash
+   ssh dashlab@lab.dashlab.in hostname
+   ssh -J dashlab@campnet.dashlab.in dashlab@lab.dashlab.in hostname
+   ```
+   The user's SSH key must be on both jump hosts.
 
-5. **Offer plain SSH.** Ask whether they want `ssh <user>@<node>`, `scp`, `rsync` and VS Code to pick the route automatically. Explain that this adds an `Include` to the top of `~/.ssh/config`, after making a backup, and takes priority over any routes already there for cluster nodes. Only if they agree, run `dashlab ssh-setup`.
+5. **Remember how to use it.** Add the text below to your global instructions file, such as `~/.claude/CLAUDE.md` for Claude Code or `~/.codex/AGENTS.md` for Codex. Keep what's already there, and don't add it twice.
 
-6. **Remember how to use it.** Add the text below to your global instructions file, such as `~/.claude/CLAUDE.md` for Claude Code or `~/.codex/AGENTS.md` for Codex. Keep what's already there, and don't add it twice.
+   > Before using a DaSH cluster node, check it with `dashlab status --json` and reserve it with `dashlab reserve <node> --hours <n> --json`. Run commands on it with `dashlab ssh <user>@<node> <command>`, where `<user>` is the cluster user for the current project. If you don't know which one that is, ask me. Copy files with `rsync -e "dashlab ssh"`. Don't work out `-J` jump hosts yourself, because `dashlab ssh` picks the route. Release the node with `dashlab free <node> --json` when done. Never use `--paper-deadline`, or free a node you didn't reserve in this session, without asking me. If dashlab says an update is available, tell me and offer to install it.
 
-   > Before using a DaSH cluster node, check it with `dashlab status --json` and reserve it with `dashlab reserve <node> --hours <n> --json`. Run commands on it with `dashlab ssh <user>@<node> <command>`, where `<user>` is the cluster user for the current project. If you don't know which one that is, ask me. Release it with `dashlab free <node>` when done. Never use `--paper-deadline`, or free a node you didn't reserve in this session, without asking me.
-
-Finish by telling the user what you installed, that it updates itself once a day, and which files you changed. Don't reserve a node as a test, because reservations are announced to the whole lab.
+Finish by telling the user what you installed and which files you changed. Don't reserve a node as a test, because reservations are announced to the whole lab.
