@@ -14,6 +14,8 @@ import io
 import json
 import os
 import re
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -23,7 +25,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.5.0"  # bump this to tell people to upgrade
+VERSION = "0.6.0"  # bump this to tell people to upgrade
 LATEST_URL = "https://raw.githubusercontent.com/DaSH-Lab-CSIS/cli/main/dashlab.py"
 UPGRADE_COMMAND = "uv tool install --force git+https://github.com/DaSH-Lab-CSIS/cli"
 
@@ -42,12 +44,19 @@ ROUTES = {  # in the order they are tried
     "direct": [],
 }
 PROBE_TIMEOUT = 3
+ROUTE_FRESH = 60  # seconds
 
 CONFIG_FILE = Path.home() / ".config" / "dashlab" / "config.json"
 ROUTE_FILE = CONFIG_FILE.with_name("last-route")
 UPDATE_FILE = CONFIG_FILE.with_name("latest-version")
 UPDATE_INTERVAL = 24 * 3600
 UPDATE_TIMEOUT = 3
+
+SSH_DIR = Path.home() / ".ssh"
+LINK_FILE = SSH_DIR / "dashlab.conf"
+LINK_INCLUDE = f"Include {LINK_FILE.name}"
+# ssh options that take a value, from `man ssh`. Needed to find the node in a command line.
+SSH_VALUE_OPTIONS = "BbcDEeFIiJLlmOoPpQRSWw"
 
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 REASONS = {
@@ -163,6 +172,13 @@ def last_route():
     return name if name in ROUTES else None
 
 
+def route_is_fresh():
+    try:
+        return time.time() - ROUTE_FILE.stat().st_mtime < ROUTE_FRESH
+    except OSError:
+        return False
+
+
 def remember_route(name):
     try:
         ROUTE_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -175,7 +191,9 @@ def pick_route(host, port=22):
     """Return the jump hosts to use for `host`.
 
     Tries the route that worked last time, then the rest in ROUTES order. A
-    route works if its first hop answers.
+    route works if its first hop answers. A route confirmed in the last minute is
+    used without asking again, because the jump hosts drop connections when many
+    are opened at once.
     """
     forced = os.environ.get("DASHLAB_ROUTE")
     if forced:
@@ -185,24 +203,43 @@ def pick_route(host, port=22):
 
     first_hops = {"lab": (LAB_HOST, 22), "campnet": (CAMPNET_HOST, 22), "direct": (host, port)}
     last = last_route()
+    if last and route_is_fresh():
+        return ROUTES[last]
     for name in sorted(ROUTES, key=lambda n: n != last):  # stable, so the rest stay in order
         if ssh_answers(*first_hops[name]):
-            if name != last:
-                remember_route(name)
+            remember_route(name)
             return ROUTES[name]
     raise DashlabError(f"Could not reach {LAB_HOST}, {CAMPNET_HOST} or {host}. Check your network connection.")
 
 
-def ssh_command(node, user=None, options=()):
-    """Build an ssh command for a node. Uses its short name so that any
-    `Host <node>` settings in ~/.ssh/config, such as IdentityFile, still apply."""
+def ssh_command(args):
+    """Turn ordinary ssh arguments into an ssh command that uses the right route.
+
+    Keeps the node's short name so that any `Host <node>` settings in
+    ~/.ssh/config, such as IdentityFile, still apply.
+    """
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "--":
+        # "-L value" uses up the next argument too, "-Lvalue" and "-tt" don't.
+        letters = args[i][1:]
+        value_at = next((n for n, c in enumerate(letters) if c in SSH_VALUE_OPTIONS), None)
+        i += 2 if value_at == len(letters) - 1 else 1
+    options, rest = args[:i], args[i:]
+    if rest[:1] == ["--"]:
+        rest = rest[1:]
+    if not rest:
+        raise UsageError("Usage: dashlab ssh [ssh options] [user@]node [command]")
+
+    target, *command = rest
+    user, at, node = target.rpartition("@")
+    if at:
+        check_name(user, "username")
+    if node.endswith(f".{DOMAIN}"):
+        node = node[:-len(DOMAIN) - 1]
     check_name(node, "node name")
     host = f"{node}.{DOMAIN}"
     jumps = ",".join(pick_route(host)) or "none"
-    cmd = ["ssh", "-o", f"HostName={host}", "-o", f"ProxyJump={jumps}"]
-    if user:
-        cmd += ["-l", check_name(user, "username")]
-    return [*cmd, *options, node]
+    return ["ssh", "-o", f"HostName={host}", "-o", f"ProxyJump={jumps}", *options, f"{user}{at}{node}", *command]
 
 
 def run_replacing_process(cmd):
@@ -332,11 +369,100 @@ def cmd_free(args):
 
 
 def cmd_ssh(args):
-    # Cluster users are per project, so there is no default. Without one, ssh falls back to ~/.ssh/config as usual.
-    user, at, node = args.target.rpartition("@")
-    if at:
-        check_name(user, "username")
-    run_replacing_process([*ssh_command(node, user or args.login), *args.command])
+    # Cluster users are per project, so there is no default. Without one, ssh
+    # falls back to ~/.ssh/config as usual.
+    run_replacing_process(ssh_command(args.args))
+
+
+def without_include(text):
+    kept = [line for line in text.splitlines(keepends=True) if line.strip() != LINK_INCLUDE]
+    return "".join(kept).lstrip("\n") if len(kept) < len(text.splitlines()) else text
+
+
+def cmd_link(args):
+    names = [check_name(n["id"], "node name") for n in request(load_config()["token"], "GET", "/v1/nodes")["nodes"]]
+    program = os.path.abspath(shutil.which(sys.argv[0]) or sys.argv[0])
+    proxy = shlex.quote(program).replace("%", "%%")
+
+    SSH_DIR.mkdir(mode=0o700, exist_ok=True)
+    LINK_FILE.write_text(
+        "# Written by `dashlab link`. Run it again when nodes are added.\n"
+        f"Host {' '.join(names)}\n"
+        f"    HostName %h.{DOMAIN}\n"
+        f"Host {' '.join(f'{n} {n}.{DOMAIN}' for n in names)}\n"
+        f"    ProxyCommand {proxy} _proxy %h %p\n"
+    )
+
+    main_config = SSH_DIR / "config"
+    backup = None
+    if not main_config.exists():
+        main_config.touch(mode=0o600)
+    existing = main_config.read_text()
+    if LINK_INCLUDE not in existing.splitlines():
+        if existing:
+            backup = SSH_DIR / "config.before-dashlab"
+            shutil.copy2(main_config, backup)
+        # Must come first: ssh uses the first value it finds, and an Include
+        # placed after a Host line would only apply to that host.
+        main_config.write_text(f"{LINK_INCLUDE}\n\n{existing}")
+
+    if args.json:
+        print_json({"linked": names, "backup": str(backup) if backup else None})
+        return
+    print(f"Linked {len(names)} nodes. Anything that uses ssh can now reach them, e.g. `ssh <user>@{names[0]}`.")
+    if backup:
+        print(f"Your previous SSH config is saved in {backup}.")
+
+
+def cmd_unlink(args):
+    main_config = SSH_DIR / "config"
+    if main_config.exists():
+        existing = main_config.read_text()
+        if without_include(existing) != existing:
+            main_config.write_text(without_include(existing))
+    LINK_FILE.unlink(missing_ok=True)
+    if args.json:
+        print_json({"unlinked": True})
+    else:
+        print("Unlinked. `dashlab ssh` still works.")
+
+
+def relay(sock):
+    """Copy stdin to the socket and the socket to stdout, until the socket closes."""
+    def upload():
+        try:
+            while data := os.read(0, 65536):
+                sock.sendall(data)
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    threading.Thread(target=upload, daemon=True).start()
+    try:
+        while data := sock.recv(65536):
+            view = memoryview(data)
+            while view:
+                view = view[os.write(1, view):]
+    except OSError:
+        pass
+
+
+def cmd_proxy(args):
+    """ProxyCommand used by the config that `dashlab link` writes."""
+    check_name(args.host, "host")
+    jumps = pick_route(args.host, args.port)
+    if jumps:
+        *earlier, last = jumps
+        via = ["-J", ",".join(earlier)] if earlier else []
+        run_replacing_process(["ssh", *via, "-W", f"{args.host}:{args.port}", last])
+    try:
+        sock = socket.create_connection((args.host, args.port), timeout=15)
+    except OSError as err:
+        raise DashlabError(f"Could not connect to {args.host}: {err}")
+    sock.settimeout(None)
+    relay(sock)
+    # Skip normal shutdown, which can hang on the thread still reading stdin.
+    os._exit(0)
 
 
 def build_parser():
@@ -364,10 +490,11 @@ def build_parser():
     p = add("free", cmd_free, "Release nodes you reserved")
     p.add_argument("nodes", nargs="+", metavar="node")
 
-    p = add("ssh", cmd_ssh, "SSH to a node, picking the route automatically")
-    p.add_argument("-l", "--login", metavar="user", help="same as <user>@<node>")
-    p.add_argument("target", metavar="[user@]node", help="user is the cluster user of the current project")
-    p.add_argument("command", nargs=argparse.REMAINDER, help="command to run on the node")
+    p = add("ssh", cmd_ssh, "SSH to a node, picking the route automatically. Takes the same arguments as ssh")
+    p.add_argument("args", nargs=argparse.REMAINDER, metavar="[ssh options] [user@]node [command]")
+
+    add("link", cmd_link, "Make plain ssh, scp, VS Code etc. reach nodes, by editing ~/.ssh/config")
+    add("unlink", cmd_unlink, "Undo `dashlab link`")
 
     add("login", cmd_login, "Save your token (get one with /token in Slack)")
     add("logout", cmd_logout, "Delete the saved token from this device")
@@ -380,7 +507,16 @@ def main():
     # --json belongs to the remote command.
     as_json = "--json" in argv and argv[0] != "ssh"
     try:
-        args = build_parser().parse_args(argv)
+        if argv[:1] == ["_proxy"]:  # internal, so it is left out of --help
+            p = Parser(prog="dashlab _proxy")
+            p.add_argument("host")
+            p.add_argument("port", type=int)
+            return cmd_proxy(p.parse_args(argv[1:])) or 0
+        if argv[:1] == ["ssh"] and argv[1:2] not in (["-h"], ["--help"]):
+            # argparse would reject ssh's own options.
+            args = argparse.Namespace(func=cmd_ssh, args=argv[1:], json=False)
+        else:
+            args = build_parser().parse_args(argv)
         if not as_json:
             update = available_update()
             if update:

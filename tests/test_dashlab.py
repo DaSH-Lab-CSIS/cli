@@ -64,9 +64,11 @@ class RouteTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def route(self, *answering):
+    def route(self, *answering, fresh=False):
         """Return the chosen route and the hosts probed to find it."""
         probed = []
+        if not fresh and dashlab.ROUTE_FILE.exists():
+            os.utime(dashlab.ROUTE_FILE, (0, 0))
 
         def answers(host, port=22):
             probed.append(host.split(".")[0])
@@ -90,6 +92,10 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(self.route("lab")[1], ["campnet", "lab"])
         self.assertEqual(self.route("lab", "campnet")[1], ["lab"])
 
+    def test_fresh_route_is_not_checked_again(self):
+        self.route("campnet")
+        self.assertEqual(self.route("lab", fresh=True), ([dashlab.CAMPNET_JUMP, dashlab.LAB_JUMP], []))
+
     def test_nothing_reachable_keeps_last_route(self):
         self.route("campnet")
         with self.assertRaises(dashlab.DashlabError):
@@ -103,7 +109,7 @@ class RouteTest(unittest.TestCase):
 
     def test_rejects_ssh_options_as_names(self):
         with self.assertRaises(dashlab.DashlabError):
-            dashlab.ssh_command("-oProxyCommand=x")
+            dashlab.ssh_command(["--", "-oProxyCommand=x"])
 
 
 class UpdateTest(unittest.TestCase):
@@ -196,18 +202,43 @@ class CliTest(unittest.TestCase):
             self.run_cli("status")
             self.assertIn(expected, self.log.read_text().splitlines()[-1])
 
-    def test_ssh_passes_command_through(self):
+    def test_ssh_takes_the_same_arguments_as_ssh(self):
+        route = "-o HostName=vagator1.dashlab.in -o ProxyJump=dashlab@campnet.dashlab.in,dashlab@lab.dashlab.in "
+        for args, expected in {
+            "proj@vagator1 ls -la --json": "proj@vagator1 ls -la --json",
+            "vagator1": "vagator1",
+            "proj@vagator1.dashlab.in": "proj@vagator1",
+            "-l proj vagator1 hostname": "-l proj vagator1 hostname",
+            "-tt -NL 1:localhost:1 -p22 proj@vagator1": "-tt -NL 1:localhost:1 -p22 proj@vagator1",
+            "proj@vagator1 -t htop": "proj@vagator1 -t htop",
+            "-- proj@vagator1 ls": "proj@vagator1 ls",
+        }.items():
+            self.run_cli("ssh", *args.split())
+            self.assertEqual(self.log.read_text().splitlines()[-1], route + expected)
+        for bad, code in {"-- @vagator1": 1, "-- -x@vagator1": 1, "a@b@vagator1": 1, "-t": 2, "": 2}.items():
+            self.run_cli("ssh", *bad.split(), code=code)
+
+    def test_link_and_unlink(self):
+        ssh_dir = self.home / ".ssh"
+        config, original = ssh_dir / "config", "Host other\n    User x\n"
         self.login()
-        options = "-o HostName=vagator1.dashlab.in -o ProxyJump=dashlab@campnet.dashlab.in,dashlab@lab.dashlab.in "
-        for args, expected in [
-            (["proj@vagator1"], "-l proj vagator1"),
-            (["-l", "proj", "vagator1"], "-l proj vagator1"),
-            (["vagator1"], "vagator1"),
-        ]:
-            self.run_cli("ssh", *args, "ls", "-la", "--json")
-            self.assertEqual(self.log.read_text().splitlines()[-1], f"{options}{expected} ls -la --json")
-        for bad in ["@vagator1", "-x@vagator1", "a@b@vagator1"]:
-            self.run_cli("ssh", "--", bad, code=1)
+        self.run_cli("link")
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        self.run_cli("unlink")
+        self.assertEqual(config.read_text(), "")
+
+        config.write_text(original)
+        out = json.loads(self.run_cli("link", "--json"))
+        self.assertEqual(out["linked"], ["vagator1", "colva1"])
+        self.assertEqual(Path(out["backup"]).read_text(), original)
+        self.assertEqual(config.read_text(), "Include dashlab.conf\n\n" + original)
+        self.assertIsNone(json.loads(self.run_cli("link", "--json"))["backup"])
+        self.assertEqual(config.read_text(), "Include dashlab.conf\n\n" + original)
+        self.assertNotIn("User ", (ssh_dir / "dashlab.conf").read_text())
+        for _ in range(2):
+            self.run_cli("unlink")
+            self.assertEqual(config.read_text(), original)
+        self.assertFalse((ssh_dir / "dashlab.conf").exists())
 
     def test_json_everywhere(self):
         self.assertIn("Not logged in", json.loads(self.run_cli("status", "--json", code=1))["error"])
