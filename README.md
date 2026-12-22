@@ -6,7 +6,21 @@ Reserve DaSH cluster nodes and SSH to them, from your terminal or a coding agent
 
 ## Install
 
-Needs Python 3.9+, OpenSSH, and SSH key access to the cluster, including the `lab` and `campnet` jump hosts. Install straight from GitHub:
+Paste this into Claude Code, Codex or another coding agent on your device:
+
+```text
+Set up the dashlab CLI for me by following
+https://raw.githubusercontent.com/DaSH-Lab-CSIS/cli/main/AGENT_SETUP.md
+```
+
+It installs the CLI, walks you through logging in, and learns how to reserve nodes for you. Paste your token only into the `dashlab login` prompt, never into the chat.
+
+You need SSH key access to the cluster, including the `lab` and `campnet` jump hosts.
+
+<details>
+<summary>Install by hand</summary>
+
+Needs Python 3.9+ and OpenSSH.
 
 ```bash
 uv tool install git+https://github.com/DaSH-Lab-CSIS/cli     # or: pipx install ...
@@ -19,6 +33,10 @@ Run `/token` in Slack, then:
 ```bash
 dashlab login <your cluster username>     # paste the token when prompted
 ```
+
+To let your coding agent use it, copy the text from step 6 of [AGENT_SETUP.md](AGENT_SETUP.md) into its instructions file.
+
+</details>
 
 ## Use
 
@@ -48,12 +66,6 @@ dashlab ssh-setup
 It writes `~/.ssh/dashlab.conf` and includes it at the top of `~/.ssh/config`, after backing that up to `config.before-dashlab`. For node names it takes priority over routes you already had there. Settings it doesn't cover, such as `IdentityFile`, still apply.
 
 If the route is ever wrong, force one with `DASHLAB_ROUTE=lab`, `campnet` or `direct`.
-
-## Claude Code
-
-Add this to `~/.claude/CLAUDE.md` on your device:
-
-> Before using a DaSH cluster node, check it with `dashlab status --json` and reserve it with `dashlab reserve <node> --hours <n> --json`. Run commands on it with `dashlab ssh <node> <command>`. Release it with `dashlab free <node>` when done. Never use `--paper-deadline`, or free a node you didn't reserve in this session, without asking me.
 
 ## Tests
 
