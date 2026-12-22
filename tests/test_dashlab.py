@@ -151,10 +151,16 @@ class CliTest(unittest.TestCase):
 
     def test_ssh_passes_command_through(self):
         self.login()
-        self.run_cli("ssh", "vagator1", "ls", "-la", "--json")
-        self.assertEqual(self.log.read_text().splitlines()[-1],
-                         "-o HostName=vagator1.dashlab.in -o ProxyJump=dashlab@campnet.dashlab.in,dashlab@lab.dashlab.in "
-                         "-l me vagator1 ls -la --json")
+        options = "-o HostName=vagator1.dashlab.in -o ProxyJump=dashlab@campnet.dashlab.in,dashlab@lab.dashlab.in "
+        for args, expected in [
+            (["proj@vagator1"], "-l proj vagator1"),
+            (["-l", "proj", "vagator1"], "-l proj vagator1"),
+            (["vagator1"], "vagator1"),  # the login user "me" must not leak in
+        ]:
+            self.run_cli("ssh", *args, "ls", "-la", "--json")
+            self.assertEqual(self.log.read_text().splitlines()[-1], f"{options}{expected} ls -la --json")
+        for bad in ["@vagator1", "-x@vagator1", "a@b@vagator1"]:
+            self.run_cli("ssh", "--", bad, code=1)
 
     def test_ssh_setup_keeps_existing_config_and_is_repeatable(self):
         self.login()
@@ -167,7 +173,9 @@ class CliTest(unittest.TestCase):
         self.run_cli("ssh-setup")
         self.assertEqual((ssh_dir / "config").read_text(), first)
         self.assertEqual((ssh_dir / "config.before-dashlab").read_text(), "Host other\n    User x\n")
-        self.assertIn("Host vagator1 colva1\n", (ssh_dir / "dashlab.conf").read_text())
+        written = (ssh_dir / "dashlab.conf").read_text()
+        self.assertIn("Host vagator1 colva1\n", written)
+        self.assertNotIn("User ", written)
 
 
 if __name__ == "__main__":

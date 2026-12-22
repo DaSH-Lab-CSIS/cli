@@ -70,7 +70,7 @@ def load_config():
     try:
         return json.loads(CONFIG_FILE.read_text())
     except FileNotFoundError:
-        raise DashlabError("Not logged in. Run /token in Slack, then `dashlab login <your cluster username>`.")
+        raise DashlabError("Not logged in. Run /token in Slack, then `dashlab login <user>`, where <user> is any cluster user you can SSH to colva1 as.")
     except ValueError:
         raise DashlabError(f"{CONFIG_FILE} is damaged. Run `dashlab login` again.")
 
@@ -188,7 +188,7 @@ def request(config, method, path, body=None):
         raise DashlabError(f"No response after {API_TIMEOUT}s. Run `dashlab status --mine` to see whether anything changed.")
     raw = raw[max(raw.find(b"HTTP/1."), 0):]  # skip anything the remote shell's startup files print
     if not raw:
-        raise DashlabError(f"Could not reach the scheduler. Check that `dashlab ssh {API_NODE}` works and that the bot is running.")
+        raise DashlabError(f"Could not reach the scheduler. Check that `dashlab ssh {config['user']}@{API_NODE}` works and that the bot is running.")
 
     try:
         response = http.client.HTTPResponse(_Response(raw))
@@ -267,15 +267,16 @@ def cmd_free(args):
 
 
 def cmd_ssh(args):
-    user = args.login
-    if not user and CONFIG_FILE.exists():
-        user = load_config()["user"]
-    run_replacing_process([*ssh_command(args.node, user), *args.command])
+    # Cluster users are per project, so never assume the one from `dashlab login`.
+    # Without one, ssh falls back to ~/.ssh/config as usual.
+    user, at, node = args.target.rpartition("@")
+    if at:
+        check_name(user, "username")
+    run_replacing_process([*ssh_command(node, user or args.login), *args.command])
 
 
 def cmd_ssh_setup(_args):
-    config = load_config()
-    names = [check_name(n["id"], "node name") for n in request(config, "GET", "/v1/nodes")["nodes"]]
+    names = [check_name(n["id"], "node name") for n in request(load_config(), "GET", "/v1/nodes")["nodes"]]
     program = os.path.abspath(shutil.which(sys.argv[0]) or sys.argv[0])
     proxy = shlex.quote(program).replace("%", "%%")
 
@@ -284,7 +285,6 @@ def cmd_ssh_setup(_args):
         "# Written by `dashlab ssh-setup`. Run it again when nodes are added.\n"
         f"Host {' '.join(names)}\n"
         f"    HostName %h.{DOMAIN}\n"
-        f"    User {check_name(config['user'], 'username')}\n"
         f"    ProxyCommand {proxy} _proxy %h %p\n"
     )
 
@@ -299,7 +299,7 @@ def cmd_ssh_setup(_args):
         main_config.write_text(f"{include}\n\n{existing}")
         main_config.chmod(0o600)
         print(f"Added `{include}` to {main_config}.")
-    print(f"Done. ssh, scp, rsync and VS Code now work with plain node names, e.g. `ssh {names[0]}`.")
+    print(f"Done. ssh, scp, rsync and VS Code now work with plain node names, e.g. `ssh <user>@{names[0]}`.")
 
 
 def relay(sock):
@@ -365,14 +365,14 @@ def build_parser():
     p.add_argument("nodes", nargs="+", metavar="node")
 
     p = add("ssh", cmd_ssh, "SSH to a node, picking the route automatically")
-    p.add_argument("-l", "--login", metavar="user", help="log in as a different user")
-    p.add_argument("node")
+    p.add_argument("-l", "--login", metavar="user", help="same as <user>@<node>")
+    p.add_argument("target", metavar="[user@]node", help="user is the cluster user of the project you're working on")
     p.add_argument("command", nargs=argparse.REMAINDER, help="command to run on the node")
 
-    add("ssh-setup", cmd_ssh_setup, "Make plain `ssh <node>`, scp, rsync and VS Code pick the route too")
+    add("ssh-setup", cmd_ssh_setup, "Make plain `ssh <user>@<node>`, scp, rsync and VS Code pick the route too")
 
     p = add("login", cmd_login, "Save your token (get one with /token in Slack)")
-    p.add_argument("username", help="your username on the cluster")
+    p.add_argument("username", help="any cluster user you can SSH to colva1 as; only used to reach the scheduler")
     add("logout", cmd_logout, "Delete the saved token from this device")
     return parser
 

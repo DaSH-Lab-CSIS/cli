@@ -31,8 +31,10 @@ It's a single file with no dependencies, so copying `dashlab.py` to `~/.local/bi
 Run `/token` in Slack, then:
 
 ```bash
-dashlab login <your cluster username>     # paste the token when prompted
+dashlab login <user>     # paste the token when prompted
 ```
+
+`<user>` is any cluster user you can SSH to colva1 as. It's only used to reach the scheduler. Reservations are made under your Slack name.
 
 To let your coding agent use it, copy the text from step 6 of [AGENT_SETUP.md](AGENT_SETUP.md) into its instructions file.
 
@@ -43,9 +45,11 @@ To let your coding agent use it, copy the text from step 6 of [AGENT_SETUP.md](A
 ```bash
 dashlab status --free
 dashlab reserve vagator1 --hours 2
-dashlab ssh vagator1
+dashlab ssh <user>@vagator1
 dashlab free vagator1
 ```
+
+`<user>` is the cluster user for the project you're working on. If you leave it out, `ssh` uses the `User` from your `~/.ssh/config`.
 
 Add `--json` to `status`, `reserve` or `free` for scripts. The exit code is 0 only if everything requested succeeded.
 
@@ -57,7 +61,7 @@ Add `--json` to `status`, `reserve` or `free` for scripts. The exit code is 0 on
 2. `campnet.dashlab.in`, then `lab.dashlab.in`
 3. direct
 
-To get the same with plain `ssh vagator1`, `scp`, `rsync` and VS Code, run this once:
+To get the same with plain `ssh <user>@vagator1`, `scp`, `rsync` and VS Code, run this once:
 
 ```bash
 dashlab ssh-setup
