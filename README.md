@@ -26,15 +26,13 @@ Needs Python 3.9+ and OpenSSH.
 uv tool install git+https://github.com/DaSH-Lab-CSIS/cli     # or: pipx install ...
 ```
 
-It's a single file with no dependencies, so copying `dashlab.py` to `~/.local/bin/dashlab` works too.
+It's a single file with no dependencies, so copying `dashlab.py` to `~/.local/bin/dashlab` works too, but then it won't update itself.
 
 Run `/token` in Slack, then:
 
 ```bash
-dashlab login <user>     # paste the token when prompted
+dashlab login     # paste the token when prompted
 ```
-
-`<user>` is any cluster user you can SSH to colva1 as. It's only used to reach the scheduler. Reservations are made under your Slack name.
 
 To let your coding agent use it, copy the text from step 6 of [AGENT_SETUP.md](AGENT_SETUP.md) into its instructions file.
 
@@ -70,6 +68,12 @@ dashlab ssh-setup
 It writes `~/.ssh/dashlab.conf` and includes it at the top of `~/.ssh/config`, after backing that up to `config.before-dashlab`. For node names it takes priority over routes you already had there. Settings it doesn't cover, such as `IdentityFile`, still apply.
 
 If the route is ever wrong, force one with `DASHLAB_ROUTE=lab`, `campnet` or `direct`.
+
+## Updates
+
+Once a day, running `dashlab` also upgrades it to the latest `main` in the background, ready for the next run. This works for `uv` and `pipx` installs. The result is in `~/.config/dashlab/update.log`. Set `DASHLAB_NO_UPDATE=1` to turn it off, and run `uv tool upgrade dashlab-cli` to update right away.
+
+So anything pushed to `main` runs on everyone's device within a day. Run the tests before pushing.
 
 ## Tests
 

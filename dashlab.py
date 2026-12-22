@@ -20,16 +20,17 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 DOMAIN = "dashlab.in"
-API_NODE = "colva1"
 API_PORT = int(os.environ.get("DASHLAB_API_PORT", "4680"))
 API_TIMEOUT = 60
 
 LAB_HOST = f"lab.{DOMAIN}"
-LAB_JUMP = f"dashlab@{LAB_HOST}"
+LAB_JUMP = f"dashlab@{LAB_HOST}"  # this is colva1, where the bot runs
+COLVA1_HOST = f"colva1.{DOMAIN}"  # the same machine from inside the lab network
 CAMPNET_HOST = f"campnet.{DOMAIN}"
 CAMPNET_JUMP = f"dashlab@{CAMPNET_HOST}"
 ROUTES = {  # in the order they are tried
@@ -41,6 +42,10 @@ PROBE_TIMEOUT = 3
 
 CONFIG_FILE = Path.home() / ".config" / "dashlab" / "config.json"
 ROUTE_FILE = CONFIG_FILE.with_name("last-route")
+UPDATE_STAMP = CONFIG_FILE.with_name("last-update")
+UPDATE_LOG = CONFIG_FILE.with_name("update.log")
+UPDATE_INTERVAL = 24 * 3600
+PACKAGE = "dashlab-cli"
 SSH_DIR = Path.home() / ".ssh"
 SSH_INCLUDE = "dashlab.conf"
 
@@ -70,7 +75,7 @@ def load_config():
     try:
         return json.loads(CONFIG_FILE.read_text())
     except FileNotFoundError:
-        raise DashlabError("Not logged in. Run /token in Slack, then `dashlab login <user>`, where <user> is any cluster user you can SSH to colva1 as.")
+        raise DashlabError("Not logged in. Run /token in Slack, then `dashlab login`.")
     except ValueError:
         raise DashlabError(f"{CONFIG_FILE} is damaged. Run `dashlab login` again.")
 
@@ -83,6 +88,41 @@ def save_config(config):
     with os.fdopen(fd, "w") as f:
         json.dump(config, f, indent=2)
     os.replace(tmp, CONFIG_FILE)
+
+
+# --- Updates -----------------------------------------------------------------
+
+def update_command():
+    """Return the command that upgrades this install, or None if it can't be."""
+    prefix = Path(sys.prefix)
+    for marker, command in {
+        "uv-receipt.toml": ["uv", "tool", "upgrade", PACKAGE],
+        "pipx_metadata.json": ["pipx", "upgrade", PACKAGE],
+    }.items():
+        if (prefix / marker).exists():
+            return command if shutil.which(command[0]) else None
+    return None  # a copied file or a development checkout
+
+
+def start_update():
+    """Once a day, upgrade in the background. Takes effect on the next run."""
+    if os.environ.get("DASHLAB_NO_UPDATE"):
+        return
+    try:
+        if time.time() - UPDATE_STAMP.stat().st_mtime < UPDATE_INTERVAL:
+            return
+    except OSError:
+        pass
+    command = update_command()
+    if not command:
+        return
+    try:
+        UPDATE_STAMP.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        UPDATE_STAMP.touch()
+        with open(UPDATE_LOG, "w") as log:
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    except OSError:
+        pass  # never let updating get in the way of the actual command
 
 
 # --- Routing -----------------------------------------------------------------
@@ -165,12 +205,12 @@ class _Response:
         return io.BytesIO(self._data)
 
 
-def request(config, method, path, body=None):
+def request(token, method, path, body=None):
     payload = b"" if body is None else json.dumps(body).encode()
     head = (
         f"{method} {path} HTTP/1.1\r\n"
         "Host: localhost\r\n"
-        f"Authorization: Bearer {config['token']}\r\n"
+        f"Authorization: Bearer {token}\r\n"
         "Content-Type: application/json\r\n"
         f"Content-Length: {len(payload)}\r\n"
         "Connection: close\r\n\r\n"
@@ -178,7 +218,9 @@ def request(config, method, path, body=None):
     # Not `ssh -W`, which keys with forwarding disabled can't use. The token goes
     # through stdin so that it doesn't show up in process lists.
     relay_command = f"bash -c 'exec 3<>/dev/tcp/127.0.0.1/{API_PORT} && cat >&3 && cat <&3'"
-    cmd = [*ssh_command(API_NODE, config["user"], ["-T"]), relay_command]
+    # The last jump host is colva1 itself, so there is no need to go any further.
+    *jumps, target = pick_route(COLVA1_HOST) or [f"dashlab@{COLVA1_HOST}"]
+    cmd = ["ssh", "-T", "-o", f"ProxyJump={','.join(jumps) or 'none'}", target, relay_command]
     try:
         # stderr is inherited so ssh can explain its own failures.
         raw = subprocess.run(cmd, input=head.encode() + payload, stdout=subprocess.PIPE, timeout=API_TIMEOUT).stdout
@@ -188,7 +230,7 @@ def request(config, method, path, body=None):
         raise DashlabError(f"No response after {API_TIMEOUT}s. Run `dashlab status --mine` to see whether anything changed.")
     raw = raw[max(raw.find(b"HTTP/1."), 0):]  # skip anything the remote shell's startup files print
     if not raw:
-        raise DashlabError(f"Could not reach the scheduler. Check that `dashlab ssh {config['user']}@{API_NODE}` works and that the bot is running.")
+        raise DashlabError(f"Could not reach the scheduler. Check that your SSH key works for {target} and that the bot is running.")
 
     try:
         response = http.client.HTTPResponse(_Response(raw))
@@ -203,17 +245,15 @@ def request(config, method, path, body=None):
 
 # --- Commands ----------------------------------------------------------------
 
-def cmd_login(args):
-    user = check_name(args.username, "username")
+def cmd_login(_args):
     if sys.stdin.isatty():
         token = getpass.getpass("Token from /token in Slack (hidden): ").strip()
     else:
         token = sys.stdin.readline().strip()
     if not re.fullmatch(r"dash_[\w-]+", token, re.ASCII):
         raise DashlabError('That doesn\'t look like a token. It should start with "dash_".')
-    config = {"user": user, "token": token}
-    me = request(config, "GET", "/v1/me")
-    save_config(config)
+    me = request(token, "GET", "/v1/me")
+    save_config({"token": token})
     print(f"Logged in as {me['name']}.")
 
 
@@ -229,7 +269,7 @@ def time_left(expires_at):
 
 
 def cmd_status(args):
-    nodes = request(load_config(), "GET", "/v1/nodes")["nodes"]
+    nodes = request(load_config()["token"], "GET", "/v1/nodes")["nodes"]
     if args.free:
         nodes = [n for n in nodes if n["status"] == "free"]
     if args.mine:
@@ -259,16 +299,15 @@ def report(result, verb, as_json):
 
 def cmd_reserve(args):
     body = {"nodes": args.nodes, "hours": args.hours, "paperDeadline": args.paper_deadline}
-    return report(request(load_config(), "POST", "/v1/reserve", body), f"Reserved for {args.hours:g}h", args.json)
+    return report(request(load_config()["token"], "POST", "/v1/reserve", body), f"Reserved for {args.hours:g}h", args.json)
 
 
 def cmd_free(args):
-    return report(request(load_config(), "POST", "/v1/free", {"nodes": args.nodes}), "Released", args.json)
+    return report(request(load_config()["token"], "POST", "/v1/free", {"nodes": args.nodes}), "Released", args.json)
 
 
 def cmd_ssh(args):
-    # Cluster users are per project, so never assume the one from `dashlab login`.
-    # Without one, ssh falls back to ~/.ssh/config as usual.
+    # Cluster users are per project, so there is no default. Without one, ssh falls back to ~/.ssh/config as usual.
     user, at, node = args.target.rpartition("@")
     if at:
         check_name(user, "username")
@@ -276,7 +315,7 @@ def cmd_ssh(args):
 
 
 def cmd_ssh_setup(_args):
-    names = [check_name(n["id"], "node name") for n in request(load_config(), "GET", "/v1/nodes")["nodes"]]
+    names = [check_name(n["id"], "node name") for n in request(load_config()["token"], "GET", "/v1/nodes")["nodes"]]
     program = os.path.abspath(shutil.which(sys.argv[0]) or sys.argv[0])
     proxy = shlex.quote(program).replace("%", "%%")
 
@@ -371,8 +410,7 @@ def build_parser():
 
     add("ssh-setup", cmd_ssh_setup, "Make plain `ssh <user>@<node>`, scp, rsync and VS Code pick the route too")
 
-    p = add("login", cmd_login, "Save your token (get one with /token in Slack)")
-    p.add_argument("username", help="any cluster user you can SSH to colva1 as; only used to reach the scheduler")
+    add("login", cmd_login, "Save your token (get one with /token in Slack)")
     add("logout", cmd_logout, "Delete the saved token from this device")
     return parser
 
@@ -387,6 +425,7 @@ def main():
     else:
         args = build_parser().parse_args()
         func = args.func
+        start_update()
     try:
         return func(args) or 0
     except DashlabError as err:

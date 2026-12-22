@@ -105,6 +105,43 @@ class RouteTest(unittest.TestCase):
             dashlab.ssh_command("-oProxyCommand=x")
 
 
+class UpdateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        env = {k: v for k, v in os.environ.items() if k != "DASHLAB_NO_UPDATE"}
+        for patch in [
+            mock.patch.object(dashlab, "UPDATE_STAMP", self.dir / "config" / "last-update"),
+            mock.patch.object(dashlab, "UPDATE_LOG", self.dir / "config" / "update.log"),
+            mock.patch.object(sys, "prefix", str(self.dir)),
+            mock.patch.object(dashlab.shutil, "which", lambda name: name),
+            mock.patch.dict(os.environ, env, clear=True),
+        ]:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def updates(self):
+        with mock.patch.object(dashlab.subprocess, "Popen") as popen:
+            dashlab.start_update()
+        return [c.args[0][0] for c in popen.call_args_list]
+
+    def test_once_a_day(self):
+        (self.dir / "uv-receipt.toml").touch()
+        self.assertEqual(self.updates(), ["uv"])
+        self.assertEqual(self.updates(), [])
+        old = dashlab.time.time() - dashlab.UPDATE_INTERVAL - 1
+        os.utime(dashlab.UPDATE_STAMP, (old, old))
+        self.assertEqual(self.updates(), ["uv"])
+
+    def test_pipx_unmanaged_and_opt_out(self):
+        self.assertEqual(self.updates(), [])
+        (self.dir / "pipx_metadata.json").touch()
+        with mock.patch.dict(os.environ, {"DASHLAB_NO_UPDATE": "1"}):
+            self.assertEqual(self.updates(), [])
+        self.assertEqual(self.updates(), ["pipx"])
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -129,11 +166,11 @@ class CliTest(unittest.TestCase):
         return r.stdout + r.stderr
 
     def login(self):
-        return self.run_cli("login", "me", stdin="dash_good\n")
+        return self.run_cli("login", stdin="dash_good\n")
 
     def test_login(self):
         self.assertIn("Not logged in", self.run_cli("status", code=1))
-        self.assertIn("Invalid or expired", self.run_cli("login", "me", stdin="dash_bad\n", code=1))
+        self.assertIn("Invalid or expired", self.run_cli("login", stdin="dash_bad\n", code=1))
         self.assertFalse((self.home / ".config/dashlab/config.json").exists())
         self.assertIn("Logged in as Me", self.login())
         self.assertEqual((self.home / ".config/dashlab/config.json").stat().st_mode & 0o777, 0o600)
@@ -148,6 +185,17 @@ class CliTest(unittest.TestCase):
         self.assertIn("Failed: colva1 (already reserved)", self.run_cli("reserve", "vagator1", "colva1", "--hours", "1", code=1))
         self.assertIn("Released: vagator1", self.run_cli("free", "vagator1"))
         self.assertNotIn("dash_good", self.log.read_text())
+        self.assertIn("-T -o ProxyJump=dashlab@campnet.dashlab.in dashlab@lab.dashlab.in bash -c", self.log.read_text())
+
+    def test_api_target_per_route(self):
+        self.login()
+        for route, expected in {
+            "lab": "ProxyJump=none dashlab@lab.dashlab.in bash",
+            "direct": "ProxyJump=none dashlab@colva1.dashlab.in bash",
+        }.items():
+            self.env["DASHLAB_ROUTE"] = route
+            self.run_cli("status")
+            self.assertIn(expected, self.log.read_text().splitlines()[-1])
 
     def test_ssh_passes_command_through(self):
         self.login()
@@ -155,7 +203,7 @@ class CliTest(unittest.TestCase):
         for args, expected in [
             (["proj@vagator1"], "-l proj vagator1"),
             (["-l", "proj", "vagator1"], "-l proj vagator1"),
-            (["vagator1"], "vagator1"),  # the login user "me" must not leak in
+            (["vagator1"], "vagator1"),
         ]:
             self.run_cli("ssh", *args, "ls", "-la", "--json")
             self.assertEqual(self.log.read_text().splitlines()[-1], f"{options}{expected} ls -la --json")
