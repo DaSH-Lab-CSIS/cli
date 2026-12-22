@@ -1,6 +1,8 @@
 import io
 import json
+import ntpath
 import os
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -144,6 +146,27 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(self.check(b""), (None, False))
 
 
+class ProxyProgramTest(unittest.TestCase):
+    def quoted(self, argv0, os_name, path_module):
+        real = os.name, os.path
+        with mock.patch.object(sys, "argv", [argv0]), mock.patch.object(dashlab.shutil, "which", lambda _p: None):
+            # Restored right away, because pathlib and others look at these too.
+            os.name, os.path = os_name, path_module
+            try:
+                return dashlab.proxy_program()
+            finally:
+                os.name, os.path = real
+
+    def test_windows(self):
+        # Windows' ssh gives this to CreateProcess, which only understands double quotes.
+        self.assertEqual(self.quoted(r"C:\Users\Jo Smith\bin\dashlab", "nt", ntpath), '"C:/Users/Jo Smith/bin/dashlab.exe"')
+        self.assertEqual(self.quoted(r"C:\bin\dashlab.exe", "nt", ntpath), '"C:/bin/dashlab.exe"')
+
+    def test_unix(self):
+        self.assertEqual(self.quoted("/home/me/bin/dashlab", "posix", posixpath), "/home/me/bin/dashlab")
+        self.assertEqual(self.quoted("/my dir/100%/dashlab", "posix", posixpath), "'/my dir/100%%/dashlab'")
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -239,6 +262,12 @@ class CliTest(unittest.TestCase):
             self.run_cli("unlink")
             self.assertEqual(config.read_text(), original)
         self.assertFalse((ssh_dir / "dashlab.conf").exists())
+
+        unusual = b"Host other\r\n    User ren\xe9\r\n"  # Windows line endings, not UTF-8
+        config.write_bytes(unusual)
+        self.run_cli("link")
+        self.run_cli("unlink")
+        self.assertEqual(config.read_bytes(), unusual)
 
     def test_json_everywhere(self):
         self.assertIn("Not logged in", json.loads(self.run_cli("status", "--json", code=1))["error"])

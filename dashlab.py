@@ -25,7 +25,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.6.0"  # bump this to tell people to upgrade
+VERSION = "0.6.1"  # bump this to tell people to upgrade
 LATEST_URL = "https://raw.githubusercontent.com/DaSH-Lab-CSIS/cli/main/dashlab.py"
 UPGRADE_COMMAND = "uv tool install --force git+https://github.com/DaSH-Lab-CSIS/cli"
 
@@ -374,37 +374,59 @@ def cmd_ssh(args):
     run_replacing_process(ssh_command(args.args))
 
 
+def proxy_program():
+    """Return this program's path, quoted for ProxyCommand."""
+    program = os.path.abspath(shutil.which(sys.argv[0]) or sys.argv[0])
+    if os.name == "nt":
+        if not program.lower().endswith(".exe"):
+            program += ".exe"  # launchers strip it from argv[0]
+        # Windows' own ssh doesn't understand single quotes, and Git's ssh runs
+        # this through a Unix shell. Both accept double quotes and forward slashes.
+        quoted = '"' + program.replace("\\", "/") + '"'
+    else:
+        quoted = shlex.quote(program)
+    return quoted.replace("%", "%%")
+
+
+def read_config(path):
+    # Keeps line endings and any non-UTF-8 bytes exactly as they are.
+    return path.read_bytes().decode("utf-8", "surrogateescape")
+
+
+def write_config(path, text):
+    path.write_bytes(text.encode("utf-8", "surrogateescape"))
+
+
 def without_include(text):
     kept = [line for line in text.splitlines(keepends=True) if line.strip() != LINK_INCLUDE]
-    return "".join(kept).lstrip("\n") if len(kept) < len(text.splitlines()) else text
+    return "".join(kept).lstrip("\r\n") if len(kept) < len(text.splitlines()) else text
 
 
 def cmd_link(args):
     names = [check_name(n["id"], "node name") for n in request(load_config()["token"], "GET", "/v1/nodes")["nodes"]]
-    program = os.path.abspath(shutil.which(sys.argv[0]) or sys.argv[0])
-    proxy = shlex.quote(program).replace("%", "%%")
 
     SSH_DIR.mkdir(mode=0o700, exist_ok=True)
-    LINK_FILE.write_text(
+    write_config(
+        LINK_FILE,
         "# Written by `dashlab link`. Run it again when nodes are added.\n"
         f"Host {' '.join(names)}\n"
         f"    HostName %h.{DOMAIN}\n"
         f"Host {' '.join(f'{n} {n}.{DOMAIN}' for n in names)}\n"
-        f"    ProxyCommand {proxy} _proxy %h %p\n"
+        f"    ProxyCommand {proxy_program()} _proxy %h %p\n"
     )
 
     main_config = SSH_DIR / "config"
     backup = None
     if not main_config.exists():
         main_config.touch(mode=0o600)
-    existing = main_config.read_text()
+    existing = read_config(main_config)
     if LINK_INCLUDE not in existing.splitlines():
         if existing:
             backup = SSH_DIR / "config.before-dashlab"
             shutil.copy2(main_config, backup)
         # Must come first: ssh uses the first value it finds, and an Include
         # placed after a Host line would only apply to that host.
-        main_config.write_text(f"{LINK_INCLUDE}\n\n{existing}")
+        write_config(main_config, f"{LINK_INCLUDE}\n\n{existing}")
 
     if args.json:
         print_json({"linked": names, "backup": str(backup) if backup else None})
@@ -417,9 +439,9 @@ def cmd_link(args):
 def cmd_unlink(args):
     main_config = SSH_DIR / "config"
     if main_config.exists():
-        existing = main_config.read_text()
+        existing = read_config(main_config)
         if without_include(existing) != existing:
-            main_config.write_text(without_include(existing))
+            write_config(main_config, without_include(existing))
     LINK_FILE.unlink(missing_ok=True)
     if args.json:
         print_json({"unlinked": True})

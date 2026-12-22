@@ -24,7 +24,7 @@ You are setting up `dashlab` on the user's own device. It reserves DaSH cluster 
    ```
    The user's SSH key must be on both jump hosts.
 
-5. **Offer to link the nodes.** Explain this to the user in your own words, then ask whether they want it:
+5. **Offer to link the nodes.** Skip this if the user has already said they don't want cluster routes in their SSH config, because that's what linking adds. Otherwise explain this to the user in your own words, then ask whether they want it:
    - **Why:** cluster nodes can only be reached through jump hosts, which differ by location. `dashlab ssh` handles that, but other tools don't know about it. Linking makes plain `ssh <user>@<node>`, `scp`, `git`, VS Code, Cursor and JetBrains work too, from anywhere, without `-J`.
    - **What it changes:** it adds an `Include` line to the top of `~/.ssh/config`, after saving a backup. It replaces any routes they already have there for cluster nodes. Check for those first and mention them.
    - **Undo:** `dashlab unlink`.
