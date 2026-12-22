@@ -1,4 +1,3 @@
-import contextlib
 import io
 import json
 import os
@@ -118,30 +117,25 @@ class UpdateTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def notice(self, reply):
-        """Return the notice printed and whether GitHub was asked."""
+    def check(self, reply):
+        """Return the latest version if it's newer, and whether GitHub was asked."""
         kwargs = {"side_effect": reply} if isinstance(reply, Exception) else {"return_value": io.BytesIO(reply)}
-        with mock.patch.object(dashlab.urllib.request, "urlopen", **kwargs) as urlopen, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            dashlab.print_update_notice()
-        return err.getvalue(), urlopen.called
+        with mock.patch.object(dashlab.urllib.request, "urlopen", **kwargs) as urlopen:
+            update = dashlab.available_update()
+        return update and update["latest"], urlopen.called
 
-    def test_notice_every_run_but_one_check_a_day(self):
-        text, asked = self.notice(b'x = 1\nVERSION = "0.10.0"  # note\n')
-        self.assertIn("0.9.0 -> 0.10.0", text)
-        self.assertTrue(asked)
-        text, asked = self.notice(b"")
-        self.assertIn("0.9.0 -> 0.10.0", text)
-        self.assertFalse(asked)
+    def test_reported_every_run_but_checked_once_a_day(self):
+        self.assertEqual(self.check(b'x = 1\nVERSION = "0.10.0"  # note\n'), ("0.10.0", True))
+        self.assertEqual(self.check(b""), ("0.10.0", False))
         old = dashlab.time.time() - dashlab.UPDATE_INTERVAL - 1
         os.utime(dashlab.UPDATE_FILE, (old, old))
-        self.assertEqual(self.notice(b'VERSION = "0.9.0"\n'), ("", True))
+        self.assertEqual(self.check(b'VERSION = "0.9.0"\n'), (None, True))
 
     def test_silent_when_offline_or_unreadable(self):
-        self.assertEqual(self.notice(OSError("offline")), ("", True))
-        self.assertEqual(self.notice(b""), ("", False))
+        self.assertEqual(self.check(OSError("offline")), (None, True))
+        self.assertEqual(self.check(b""), (None, False))
         dashlab.UPDATE_FILE.write_text("junk")
-        self.assertEqual(self.notice(b""), ("", False))
+        self.assertEqual(self.check(b""), (None, False))
 
 
 class CliTest(unittest.TestCase):
@@ -184,7 +178,7 @@ class CliTest(unittest.TestCase):
 
     def test_status_reserve_free(self):
         self.login()
-        self.assertEqual([n["id"] for n in json.loads(self.run_cli("status", "--free", "--json"))], ["vagator1"])
+        self.assertEqual([n["id"] for n in json.loads(self.run_cli("status", "--free", "--json"))["nodes"]], ["vagator1"])
         self.assertIn("you, ", self.run_cli("status", "--mine"))
         self.assertIn("Reserved for 2h: vagator1", self.run_cli("reserve", "vagator1", "--hours", "2"))
         self.assertIn("Failed: colva1 (already reserved)", self.run_cli("reserve", "vagator1", "colva1", "--hours", "1", code=1))
@@ -222,7 +216,17 @@ class CliTest(unittest.TestCase):
         self.assertEqual(json.loads(self.run_cli("login", "--json", stdin="dash_good\n"))["name"], "Me")
         failed = json.loads(self.run_cli("reserve", "colva1", "--hours", "1", "--json", code=1))["failed"]
         self.assertEqual(failed, [{"id": "colva1", "reason": "already_reserved"}])
-        self.assertEqual(json.loads(self.run_cli("logout", "--json")), {"loggedOut": True})
+        self.assertEqual(json.loads(self.run_cli("logout", "--json")), {"loggedOut": True, "update": None})
+
+    def test_update_is_in_json_or_on_stderr(self):
+        self.login()
+        (self.home / ".config" / "dashlab" / "latest-version").write_text("99.0.0")
+        for args, code in [(["status"], 0), (["free", "vagator1"], 0), (["reserve", "colva1", "--hours", "1"], 1),
+                           (["reserve"], 2), (["logout"], 0), (["status"], 1)]:
+            out = json.loads(self.run_cli(*args, "--json", code=code))  # also fails if stderr isn't empty
+            self.assertEqual(out["update"]["latest"], "99.0.0")
+            self.assertIn("uv tool install", out["update"]["message"])
+        self.assertIn("99.0.0 is available", self.run_cli("ssh", "proj@vagator1", "true"))
 
 
 if __name__ == "__main__":

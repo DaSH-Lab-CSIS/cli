@@ -36,11 +36,13 @@ Every command except `ssh` takes `--json`:
 
 | Command | Output |
 |---|---|
-| `status` | `[{"id", "description", "tags", "status", "reservedBy", "mine", "expiresAt"}]`, where `status` is `free`, `reserved` or `disabled` |
+| `status` | `{"nodes": [{"id", "description", "tags", "status", "reservedBy", "mine", "expiresAt"}]}`, where `status` is `free`, `reserved` or `disabled` |
 | `reserve`, `free` | `{"succeeded": ["vagator1"], "failed": [{"id", "reason"}]}` |
 | `login` | `{"name", "userId"}` |
 | `logout` | `{"loggedOut": true}` |
 | any error | `{"error": "message"}` |
+
+All of these also have `update`. It is `null`, or `{"current", "latest", "command", "message"}` when there is a newer version. Agents should then suggest upgrading with `command`.
 
 Failure reasons are `already_reserved`, `disabled`, `not_reserved` and `not_owner`.
 
@@ -58,7 +60,7 @@ To force one, set `DASHLAB_ROUTE` to `lab`, `campnet` or `direct`.
 
 ## Updates
 
-The CLI checks GitHub once a day and prints a notice to stderr if there's a newer version. It never updates itself. To upgrade:
+The CLI checks GitHub once a day for a newer version. It reports one in `update` with `--json`, and on stderr otherwise. It never updates itself. To upgrade:
 
 ```bash
 uv tool install --force git+https://github.com/DaSH-Lab-CSIS/cli

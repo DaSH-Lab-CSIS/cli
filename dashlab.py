@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.4.0"  # bump this to tell people to upgrade
+VERSION = "0.5.0"  # bump this to tell people to upgrade
 LATEST_URL = "https://raw.githubusercontent.com/DaSH-Lab-CSIS/cli/main/dashlab.py"
 UPGRADE_COMMAND = "uv tool install --force git+https://github.com/DaSH-Lab-CSIS/cli"
 
@@ -123,13 +123,25 @@ def latest_version():
     return version
 
 
-def print_update_notice():
+def available_update():
+    """Return details of a newer version, or None."""
     try:
         latest = latest_version()
-        if parse_version(latest) > parse_version(VERSION):
-            print(f"dashlab: update available ({VERSION} -> {latest}). Upgrade with: {UPGRADE_COMMAND}", file=sys.stderr)
+        if parse_version(latest) <= parse_version(VERSION):
+            return None
     except (OSError, ValueError):
-        pass  # never let this get in the way of the actual command
+        return None  # never let this get in the way of the actual command
+    return {
+        "current": VERSION,
+        "latest": latest,
+        "command": UPGRADE_COMMAND,
+        "message": f"dashlab {latest} is available (this is {VERSION}). "
+                   f"Agents: tell the user and offer to upgrade with `{UPGRADE_COMMAND}`.",
+    }
+
+
+def print_json(data):
+    print(json.dumps({**data, "update": available_update()}, indent=2))
 
 
 # --- Routing -----------------------------------------------------------------
@@ -262,7 +274,7 @@ def cmd_login(args):
     me = request(token, "GET", "/v1/me")
     save_config({"token": token})
     if args.json:
-        print(json.dumps({"name": me["name"], "userId": me["userId"]}, indent=2))
+        print_json({"name": me["name"], "userId": me["userId"]})
     else:
         print(f"Logged in as {me['name']}.")
 
@@ -270,7 +282,7 @@ def cmd_login(args):
 def cmd_logout(args):
     CONFIG_FILE.unlink(missing_ok=True)
     if args.json:
-        print(json.dumps({"loggedOut": True}, indent=2))
+        print_json({"loggedOut": True})
         return
     print("Token removed from this device. Use `/token revoke` in Slack to cancel it everywhere.")
 
@@ -288,7 +300,7 @@ def cmd_status(args):
     if args.mine:
         nodes = [n for n in nodes if n["mine"]]
     if args.json:
-        print(json.dumps(nodes, indent=2))
+        print_json({"nodes": nodes})
         return
     if not nodes:
         print("No matching nodes.")
@@ -301,7 +313,7 @@ def cmd_status(args):
 
 def report(result, verb, as_json):
     if as_json:
-        print(json.dumps(result, indent=2))
+        print_json(result)
     else:
         if result["succeeded"]:
             print(f"{verb}: {', '.join(result['succeeded'])}")
@@ -369,11 +381,14 @@ def main():
     as_json = "--json" in argv and argv[0] != "ssh"
     try:
         args = build_parser().parse_args(argv)
-        print_update_notice()
+        if not as_json:
+            update = available_update()
+            if update:
+                print(update["message"], file=sys.stderr)
         return args.func(args) or 0
     except DashlabError as err:
         if as_json:
-            print(json.dumps({"error": str(err)}, indent=2))
+            print_json({"error": str(err)})
         else:
             print(f"dashlab: {err}", file=sys.stderr)
         return 2 if isinstance(err, UsageError) else 1
