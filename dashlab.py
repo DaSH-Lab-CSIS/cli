@@ -25,7 +25,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.6.1"  # bump this to tell people to upgrade
+VERSION = "0.6.2"  # bump this to tell people to upgrade
 LATEST_URL = "https://raw.githubusercontent.com/DaSH-Lab-CSIS/cli/main/dashlab.py"
 UPGRADE_COMMAND = "uv tool install --force git+https://github.com/DaSH-Lab-CSIS/cli"
 
@@ -43,7 +43,8 @@ ROUTES = {  # in the order they are tried
     "campnet": [CAMPNET_JUMP, LAB_JUMP],
     "direct": [],
 }
-PROBE_TIMEOUT = 3
+PROBE_TIMEOUT = 3  # to connect
+BANNER_TIMEOUT = 8  # to say hello once connected, which a busy server can be slow to do
 ROUTE_FRESH = 60  # seconds
 
 CONFIG_FILE = Path.home() / ".config" / "dashlab" / "config.json"
@@ -158,7 +159,7 @@ def print_json(data):
 def ssh_answers(host, port=22):
     try:
         with socket.create_connection((host, port), timeout=PROBE_TIMEOUT) as s:
-            s.settimeout(PROBE_TIMEOUT)
+            s.settimeout(BANNER_TIMEOUT)
             return s.recv(4) == b"SSH-"
     except OSError:
         return False
@@ -209,7 +210,9 @@ def pick_route(host, port=22):
         if ssh_answers(*first_hops[name]):
             remember_route(name)
             return ROUTES[name]
-    raise DashlabError(f"Could not reach {LAB_HOST}, {CAMPNET_HOST} or {host}. Check your network connection.")
+    # The check can fail by chance, so let ssh try anyway. If it's a real problem,
+    # ssh explains it better than we could.
+    return ROUTES[last or "campnet"]
 
 
 def ssh_command(args):

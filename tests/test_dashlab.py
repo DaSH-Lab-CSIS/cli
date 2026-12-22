@@ -98,11 +98,11 @@ class RouteTest(unittest.TestCase):
         self.route("campnet")
         self.assertEqual(self.route("lab", fresh=True), ([dashlab.CAMPNET_JUMP, dashlab.LAB_JUMP], []))
 
-    def test_nothing_reachable_keeps_last_route(self):
-        self.route("campnet")
-        with self.assertRaises(dashlab.DashlabError):
-            self.route()
-        self.assertEqual(dashlab.last_route(), "campnet")
+    def test_nothing_answers_still_lets_ssh_try(self):
+        self.assertEqual(self.route()[0], [dashlab.CAMPNET_JUMP, dashlab.LAB_JUMP])
+        self.assertIsNone(dashlab.last_route())
+        self.route("lab")
+        self.assertEqual(self.route()[0], [dashlab.LAB_JUMP])
 
     def test_ignores_damaged_route_file(self):
         self.route("campnet")
