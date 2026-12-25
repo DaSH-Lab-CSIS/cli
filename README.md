@@ -13,7 +13,7 @@ Set up the dashlab CLI for me by following
 https://raw.githubusercontent.com/DaSH-Lab-CSIS/cli/main/AGENT_SETUP.md
 ```
 
-It installs the CLI and learns how to use it. You log in yourself: run `/token` in Slack, then `dashlab login` in a terminal. Never paste the token into the chat.
+It installs the CLI and learns how to use it. You log in yourself: run `/info token` in Slack, then `dashlab login` in a terminal. Never paste the token into the chat.
 
 You need Python 3.9+, OpenSSH, and an SSH key that works on the `lab` and `campnet` jump hosts.
 

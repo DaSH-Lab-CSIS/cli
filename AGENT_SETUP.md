@@ -12,7 +12,7 @@ You are setting up `dashlab` on the user's own device. It reserves DaSH cluster 
    Check that `dashlab --help` works. If the command isn't found, run `uv tool update-shell` or `pipx ensurepath` and have the user open a new terminal.
 
 3. **Have the user log in.** Ask them to do this themselves, in a separate terminal:
-   - run `/token` in Slack and copy the token
+   - run `/info token` in Slack and copy the token
    - run `dashlab login` and paste it at the hidden prompt
 
    Never ask for the token in chat, and never read `~/.config/dashlab/config.json`. Wait until they say it's done.

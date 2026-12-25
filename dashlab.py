@@ -25,7 +25,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.6.2"  # bump this to tell people to upgrade
+VERSION = "0.6.3"  # bump this to tell people to upgrade
 LATEST_URL = "https://raw.githubusercontent.com/DaSH-Lab-CSIS/cli/main/dashlab.py"
 UPGRADE_COMMAND = "uv tool install --force git+https://github.com/DaSH-Lab-CSIS/cli"
 
@@ -94,7 +94,7 @@ def load_config():
     try:
         return json.loads(CONFIG_FILE.read_text())
     except FileNotFoundError:
-        raise DashlabError("Not logged in. Run /token in Slack, then `dashlab login`.")
+        raise DashlabError("Not logged in. Run `/info token` in Slack, then `dashlab login`.")
     except ValueError:
         raise DashlabError(f"{CONFIG_FILE} is damaged. Run `dashlab login` again.")
 
@@ -306,7 +306,7 @@ def request(token, method, path, body=None):
 
 def cmd_login(args):
     if sys.stdin.isatty():
-        token = getpass.getpass("Token from /token in Slack (hidden): ").strip()
+        token = getpass.getpass("Token from /info token in Slack (hidden): ").strip()
     else:
         token = sys.stdin.readline().strip()
     if not re.fullmatch(r"dash_[\w-]+", token, re.ASCII):
@@ -324,7 +324,7 @@ def cmd_logout(args):
     if args.json:
         print_json({"loggedOut": True})
         return
-    print("Token removed from this device. Use `/token revoke` in Slack to cancel it everywhere.")
+    print("Token removed from this device. Use `/info token revoke` in Slack to cancel it everywhere.")
 
 
 def time_left(expires_at):
@@ -521,7 +521,7 @@ def build_parser():
     add("link", cmd_link, "Make plain ssh, scp, VS Code etc. reach nodes, by editing ~/.ssh/config")
     add("unlink", cmd_unlink, "Undo `dashlab link`")
 
-    add("login", cmd_login, "Save your token (get one with /token in Slack)")
+    add("login", cmd_login, "Save your token (get one with /info token in Slack)")
     add("logout", cmd_logout, "Delete the saved token from this device")
     return parser
 
